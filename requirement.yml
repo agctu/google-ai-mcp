@@ -1,0 +1,51 @@
+desc:
+  this is a mcp utilizing playwright to communicate with google ai.
+  This mcp should support both stdio and http modes
+
+dependency:
+  - fastmcp
+  - playwright
+
+language:
+  python
+
+tools:
+  start_session:
+    return:
+      session_id:
+        type: string
+        desc: session id
+  ask:
+    param:
+      session_id:
+        type: string
+      prompt:
+        type: string
+    return:
+      reply:
+        type: string
+        desc: reply in raw text format
+      links:
+        type: array
+        desc: links provided by google ai
+        child:
+          - type: object
+            child:
+              name:
+                type: string
+              url:
+                type: string
+
+how to do:
+  You need to use /playwright to explorer the google ai ui structures.
+  find the exact selectors of the key ui elements like input box or reply region.
+  Then write your knowledge in to a script. Test the script before writing the mcp wrapper.
+  When the script is ok. Write the mcp wrapper.
+  You need to test the mcp wrapper, by installing the mcp and use it.
+
+How to use google ai:
+  - navigate to www.google.com
+  - click AI Mode button to enter the conversation page
+  - Then add your prompt in the text input box, waiting for the reply and links
+  - continue adding questions for reply and links
+
