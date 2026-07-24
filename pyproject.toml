@@ -1,0 +1,25 @@
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "google-ai-mcp"
+version = "0.1.0"
+description = "MCP server that talks to Google AI Mode via Playwright"
+requires-python = ">=3.10"
+dependencies = [
+    "fastmcp",
+    "playwright",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest",
+    "pytest-asyncio",
+]
+
+[project.scripts]
+google-ai-mcp = "server:main"
+
+[tool.setuptools]
+py-modules = ["server", "google_ai"]

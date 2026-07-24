@@ -1,0 +1,5 @@
+__pycache__/
+*.pyc
+.playwright-mcp/
+.google_ai_mcp_profile/
+*.egg-info

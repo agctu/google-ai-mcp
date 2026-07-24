@@ -1,0 +1,103 @@
+"""FastMCP server exposing Google AI Mode as two tools.
+
+Tools (per requirement.yml):
+  * ``start_session()`` -> ``{session_id}``
+  * ``ask(session_id, prompt)`` -> ``{reply, links: [{name, url}]}``
+
+Each session owns one persistent, headed Chromium tab kept alive for the life
+of the server process so multi-turn conversations retain their context.
+
+Set ``GOOGLE_AI_MCP_HEADLESS=1`` to run headless (note: Google usually blocks
+headless with a CAPTCHA, so headed is the default).
+
+Transports (default stdio)::
+
+    python server.py                          # stdio
+    python server.py --transport http         # streamable HTTP on 127.0.0.1:8000
+    python server.py --transport http --host 0.0.0.0 --port 9000
+    python server.py --transport sse          # SSE
+
+Host/port/transport can also be set via the ``GOOGLE_AI_MCP_TRANSPORT``,
+``GOOGLE_AI_MCP_HOST`` and ``GOOGLE_AI_MCP_PORT`` environment variables.
+"""
+
+from __future__ import annotations
+
+import os
+import uuid
+from typing import Any
+
+from fastmcp import FastMCP
+from playwright.async_api import async_playwright
+
+from google_ai import GoogleAISession
+
+mcp = FastMCP("google-ai")
+
+# Lazily-started shared Playwright driver + live sessions by id.
+_playwright = None
+_sessions: dict[str, GoogleAISession] = {}
+_HEADLESS = os.environ.get("GOOGLE_AI_MCP_HEADLESS", "").lower() in ("1", "true", "yes")
+
+
+async def _get_playwright():
+    global _playwright
+    if _playwright is None:
+        _playwright = await async_playwright().start()
+    return _playwright
+
+
+@mcp.tool
+async def start_session() -> dict[str, str]:
+    """Open a new Google AI Mode conversation and return its session id."""
+    pw = await _get_playwright()
+    session = await GoogleAISession.create(pw, headless=_HEADLESS)
+    session_id = uuid.uuid4().hex
+    _sessions[session_id] = session
+    return {"session_id": session_id}
+
+
+@mcp.tool
+async def ask(session_id: str, prompt: str) -> dict[str, Any]:
+    """Ask a question in an existing session; returns the reply text and links.
+
+    ``links`` is a list of ``{"name": str, "url": str}`` source citations for
+    the reply.
+    """
+    session = _sessions.get(session_id)
+    if session is None:
+        raise ValueError(f"Unknown session_id: {session_id}")
+    return await session.ask(prompt)
+
+
+def main() -> None:
+    import argparse
+
+    parser = argparse.ArgumentParser(description="Google AI Mode MCP server")
+    parser.add_argument(
+        "--transport",
+        choices=["stdio", "http", "sse"],
+        default=os.environ.get("GOOGLE_AI_MCP_TRANSPORT", "stdio"),
+        help="Transport to serve on (default: stdio).",
+    )
+    parser.add_argument(
+        "--host",
+        default=os.environ.get("GOOGLE_AI_MCP_HOST", "127.0.0.1"),
+        help="Bind host for http/sse transports (default: 127.0.0.1).",
+    )
+    parser.add_argument(
+        "--port",
+        type=int,
+        default=int(os.environ.get("GOOGLE_AI_MCP_PORT", "8000")),
+        help="Bind port for http/sse transports (default: 8000).",
+    )
+    args = parser.parse_args()
+
+    if args.transport == "stdio":
+        mcp.run(transport="stdio")
+    else:
+        mcp.run(transport=args.transport, host=args.host, port=args.port)
+
+
+if __name__ == "__main__":
+    main()
