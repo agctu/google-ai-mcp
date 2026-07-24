@@ -3,6 +3,7 @@
 Tools (per requirement.yml):
   * ``start_session()`` -> ``{session_id}``
   * ``ask(session_id, prompt)`` -> ``{reply, links: [{name, url}]}``
+  * ``close_session(session_id)`` -> ``{ok: true}``
 
 Each session owns one persistent, headed Chromium tab kept alive for the life
 of the server process so multi-turn conversations retain their context.
@@ -13,21 +14,26 @@ headless with a CAPTCHA, so headed is the default).
 Transports (default stdio)::
 
     python server.py                          # stdio
-    python server.py --transport http         # streamable HTTP on 127.0.0.1:8000
+    python server.py --transport http         # HTTP (streamable) on 127.0.0.1:8000
     python server.py --transport http --host 0.0.0.0 --port 9000
     python server.py --transport sse          # SSE
 
 Host/port/transport can also be set via the ``GOOGLE_AI_MCP_TRANSPORT``,
-``GOOGLE_AI_MCP_HOST`` and ``GOOGLE_AI_MCP_PORT`` environment variables.
+``GOOGLE_AI_MCP_HOST`` and ``GOOGLE_AI_MCP_PORT`` environment variables
+(``HEADLESS`` is read at session-creation time, not import time, so it picks
+up env changes after the process starts).
 """
 
 from __future__ import annotations
 
+import argparse
+import asyncio
 import os
 import uuid
 from typing import Any
 
 from fastmcp import FastMCP
+from fastmcp.exceptions import ToolError
 from playwright.async_api import async_playwright
 
 from google_ai import GoogleAISession
@@ -35,15 +41,30 @@ from google_ai import GoogleAISession
 mcp = FastMCP("google-ai")
 
 # Lazily-started shared Playwright driver + live sessions by id.
+# The driver is shared across sessions to avoid leaking Chromium instances;
+# the lock makes concurrent first-call initialisation safe.
 _playwright = None
+_pw_lock = asyncio.Lock()
 _sessions: dict[str, GoogleAISession] = {}
-_HEADLESS = os.environ.get("GOOGLE_AI_MCP_HEADLESS", "").lower() in ("1", "true", "yes")
+
+
+def _read_headless() -> bool:
+    """Read the headless flag from the *current* environment.
+
+    Re-reading per-call (rather than caching at import) means setting the
+    variable after the process starts still takes effect for new sessions.
+    """
+    return os.environ.get("GOOGLE_AI_MCP_HEADLESS", "").lower() in (
+        "1", "true", "yes", "on",
+    )
 
 
 async def _get_playwright():
     global _playwright
     if _playwright is None:
-        _playwright = await async_playwright().start()
+        async with _pw_lock:
+            if _playwright is None:  # double-check after acquiring lock
+                _playwright = await async_playwright().start()
     return _playwright
 
 
@@ -51,7 +72,7 @@ async def _get_playwright():
 async def start_session() -> dict[str, str]:
     """Open a new Google AI Mode conversation and return its session id."""
     pw = await _get_playwright()
-    session = await GoogleAISession.create(pw, headless=_HEADLESS)
+    session = await GoogleAISession.create(pw, headless=_read_headless())
     session_id = uuid.uuid4().hex
     _sessions[session_id] = session
     return {"session_id": session_id}
@@ -66,13 +87,22 @@ async def ask(session_id: str, prompt: str) -> dict[str, Any]:
     """
     session = _sessions.get(session_id)
     if session is None:
-        raise ValueError(f"Unknown session_id: {session_id}")
+        # Raise ToolError directly so the message survives even when the
+        # client has FASTMCP_MASK_ERROR_DETAILS enabled.
+        raise ToolError(f"Unknown session_id: {session_id}")
     return await session.ask(prompt)
 
 
-def main() -> None:
-    import argparse
+@mcp.tool
+async def close_session(session_id: str) -> dict[str, bool]:
+    """Close a session and release its browser resources. Idempotent."""
+    session = _sessions.pop(session_id, None)
+    if session is not None:
+        await session.close()
+    return {"ok": True}
 
+
+def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="Google AI Mode MCP server")
     parser.add_argument(
         "--transport",
@@ -91,8 +121,11 @@ def main() -> None:
         default=int(os.environ.get("GOOGLE_AI_MCP_PORT", "8000")),
         help="Bind port for http/sse transports (default: 8000).",
     )
-    args = parser.parse_args()
+    return parser.parse_args(argv)
 
+
+def main(argv: list[str] | None = None) -> None:
+    args = _parse_args(argv)
     if args.transport == "stdio":
         mcp.run(transport="stdio")
     else:
