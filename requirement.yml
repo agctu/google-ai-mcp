@@ -35,6 +35,50 @@ tools:
                 type: string
               url:
                 type: string
+  close_session:
+    param:
+      session_id:
+        type: string
+    return:
+      ok:
+        type: boolean
+
+dfx:
+  robustness:
+    anti bot detection:
+      When bot detection of google ai is encountered, close that session, with for 1-3s and start a new one. It seems whether there is sorry in the url can be used to determine if it is a bot detection page.
+
+e2e test:
+  dependency:
+    fastmcp client
+  test cases:
+    single:
+      steps:
+        1. start_session
+        2. ask
+        3. close session
+    multiple round:
+      steps:
+        1. start_session
+        2. ask
+        3. ask more
+        4. ask more
+        5. close_session
+    coast2coast:
+      steps:
+        1. start_session
+        2. ask
+        3. close start_session
+        4. start_session
+        5. ask
+        6. close session
+    multiple:
+      steps:
+        1. start_session
+        2. ask
+        3. start another session
+        4. ask using another session
+        5. start a third session
 
 how to do:
   You need to use /playwright to explorer the google ai ui structures.
