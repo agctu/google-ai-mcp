@@ -27,10 +27,13 @@ from playwright.async_api import Page, async_playwright
 class BotDetectedError(Exception):
     """Raised when Google shows the 'sorry' bot-detection page."""
 
-# Persistent profile dir. Reusing a real profile (with cookies/consent) is what
-# keeps Google from serving the "unusual traffic" CAPTCHA that headless,
-# fresh-profile browsers reliably trip.
-_PROFILE_DIR = os.environ.get(
+# Base directory under which per-session profile sub-directories live.
+# A persistent context with a real profile (cookies/consent) is what keeps
+# Google from serving the "unusual traffic" CAPTCHA that headless,
+# fresh-profile browsers reliably trip. We can't share one profile across
+# concurrent sessions — Chromium locks the user-data-dir — so each session
+# gets its own sub-directory.
+_PROFILE_BASE = os.environ.get(
     "GOOGLE_AI_MCP_PROFILE",
     os.path.join(os.path.expanduser("~"), ".google_ai_mcp_profile"),
 )
@@ -76,9 +79,25 @@ class GoogleAISession:
     # -- lifecycle ---------------------------------------------------------
 
     @classmethod
-    async def create(cls, playwright, headless: bool = False) -> "GoogleAISession":
+    async def create(
+        cls,
+        playwright,
+        headless: bool = False,
+        profile_dir: str | None = None,
+    ) -> "GoogleAISession":
+        """Launch a persistent context for one conversation.
+
+        ``profile_dir`` is the per-session user-data-dir; concurrent sessions
+        need separate dirs because Chromium locks the dir. Defaults to a
+        unique sub-directory under ``_PROFILE_BASE``.
+        """
+        import uuid as _uuid
+
+        if profile_dir is None:
+            os.makedirs(_PROFILE_BASE, exist_ok=True)
+            profile_dir = os.path.join(_PROFILE_BASE, _uuid.uuid4().hex)
         context = await playwright.chromium.launch_persistent_context(
-            _PROFILE_DIR,
+            profile_dir,
             headless=headless,
             locale="en-US",
             viewport={"width": 1280, "height": 900},
