@@ -23,6 +23,10 @@ from typing import Any
 
 from playwright.async_api import Page, async_playwright
 
+
+class BotDetectedError(Exception):
+    """Raised when Google shows the 'sorry' bot-detection page."""
+
 # Persistent profile dir. Reusing a real profile (with cookies/consent) is what
 # keeps Google from serving the "unusual traffic" CAPTCHA that headless,
 # fresh-profile browsers reliably trip.
@@ -103,6 +107,8 @@ class GoogleAISession:
             )
             await self._page.goto(url, wait_until="domcontentloaded")
             self._started = True
+            if "sorry" in self._page.url.lower():
+                raise BotDetectedError(f"bot detection page: {self._page.url}")
         else:
             box = self._page.locator("textarea").last
             await box.wait_for(state="visible", timeout=timeout * 1000)

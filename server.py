@@ -29,6 +29,7 @@ from __future__ import annotations
 import argparse
 import asyncio
 import os
+import random
 import uuid
 from typing import Any
 
@@ -36,7 +37,7 @@ from fastmcp import FastMCP
 from fastmcp.exceptions import ToolError
 from playwright.async_api import async_playwright
 
-from google_ai import GoogleAISession
+from google_ai import BotDetectedError, GoogleAISession
 
 mcp = FastMCP("google-ai")
 
@@ -84,13 +85,35 @@ async def ask(session_id: str, prompt: str) -> dict[str, Any]:
 
     ``links`` is a list of ``{"name": str, "url": str}`` source citations for
     the reply.
+
+    If the underlying session hits Google's bot-detection page, the broken
+    session is closed, we wait 1-3 seconds, and a fresh session is created
+    under the same ``session_id``; the ask is retried once on the new
+    session. If the retry also gets bot-detected, the error propagates.
     """
     session = _sessions.get(session_id)
     if session is None:
         # Raise ToolError directly so the message survives even when the
         # client has FASTMCP_MASK_ERROR_DETAILS enabled.
         raise ToolError(f"Unknown session_id: {session_id}")
-    return await session.ask(prompt)
+    try:
+        return await session.ask(prompt)
+    except BotDetectedError:
+        pass
+
+    # --- auto-recovery ------------------------------------------------- #
+    old = _sessions.pop(session_id, None)
+    if old is not None:
+        try:
+            await old.close()
+        except Exception:
+            pass  # best-effort: the page is on the sorry page anyway
+    await asyncio.sleep(random.uniform(1, 3))
+
+    pw = await _get_playwright()
+    new_session = await GoogleAISession.create(pw, headless=_read_headless())
+    _sessions[session_id] = new_session
+    return await new_session.ask(prompt)
 
 
 @mcp.tool

@@ -23,13 +23,19 @@ from fastmcp import Client
 from fastmcp.exceptions import ToolError
 
 import server
+from google_ai import BotDetectedError
 
 
 # --------------------------------------------------------------------------- #
 # Fakes / fixtures                                                            #
 # --------------------------------------------------------------------------- #
 class FakeSession:
-    """Stand-in for GoogleAISession that records prompts instead of browsing."""
+    """Stand-in for GoogleAISession that records prompts instead of browsing.
+
+    Optional scripted ``BotDetectedError`` raises let tests simulate Google's
+    anti-bot response. ``bot_raises_remaining`` counts down on each call: when
+    > 0, ``ask`` raises instead of returning the canned reply.
+    """
 
     created: list["FakeSession"] = []
 
@@ -37,6 +43,7 @@ class FakeSession:
         self.headless = headless
         self.prompts: list[str] = []
         self.closed = False
+        self.bot_raises_remaining: int = 0
         FakeSession.created.append(self)
 
     @classmethod
@@ -45,6 +52,11 @@ class FakeSession:
 
     async def ask(self, prompt: str, timeout: float = 60.0) -> dict:
         self.prompts.append(prompt)
+        if self.bot_raises_remaining > 0:
+            self.bot_raises_remaining -= 1
+            raise BotDetectedError(
+                f"https://www.google.com/sorry/index?continue=... (fake)"
+            )
         return {
             "reply": f"reply::{prompt}",
             "links": [
@@ -209,6 +221,105 @@ async def test_ask_after_close_fails_clearly(client):
     await client.call_tool("close_session", {"session_id": sid})
     with pytest.raises(ToolError):
         await client.call_tool("ask", {"session_id": sid, "prompt": "hi"})
+
+
+# --------------------------------------------------------------------------- #
+# bot-detection auto-recovery                                                 #
+# --------------------------------------------------------------------------- #
+async def test_ask_recovers_when_first_call_detects(client, monkeypatch):
+    """If the first ask raises BotDetectedError, the server creates a fresh
+    session under the same session_id, retries once, and returns the new reply.
+
+    Avoid the real 1-3s sleep so the suite stays fast.
+    """
+    async def fast_sleep(_):
+        return None
+    monkeypatch.setattr(server.asyncio, "sleep", fast_sleep)
+
+    sid = (await client.call_tool("start_session", {})).data["session_id"]
+    # The session was just created; arm it to raise on its first ask only,
+    # so the recovery path runs and the replacement session succeeds.
+    pre_recovery_session = server._sessions[sid]
+    pre_recovery_session.bot_raises_remaining = 1
+
+    out = (await client.call_tool(
+        "ask", {"session_id": sid, "prompt": "what is python?"}
+    )).data
+
+    # recovery is transparent to the client: same session_id, real reply
+    assert sid in server._sessions
+    assert out["reply"] == "reply::what is python?"
+
+    # the broken session was closed and a new one was created
+    assert pre_recovery_session.closed is True
+    assert server._sessions[sid] is not pre_recovery_session
+    assert len(FakeSession.created) >= 2
+
+
+async def test_ask_propagates_when_retry_also_detects(client, monkeypatch):
+    """If even the fresh session is bot-detected, the error propagates as
+    a ToolError — the server must not retry forever."""
+    async def fast_sleep(_):
+        return None
+    monkeypatch.setattr(server.asyncio, "sleep", fast_sleep)
+
+    # every FakeSession created in this test will raise on its first ask
+    class AlwaysDetected(FakeSession):
+        @classmethod
+        async def create(cls, playwright, headless=False):
+            inst = cls(headless)
+            inst.bot_raises_remaining = 1
+            return inst
+
+    monkeypatch.setattr(server, "GoogleAISession", AlwaysDetected)
+    server._sessions.clear()
+    FakeSession.created.clear()
+
+    sid = (await client.call_tool("start_session", {})).data["session_id"]
+    with pytest.raises(ToolError):
+        await client.call_tool(
+            "ask", {"session_id": sid, "prompt": "what is python?"}
+        )
+
+
+async def test_recovery_does_not_swap_session_id(client, monkeypatch):
+    """The client must see the same session_id after recovery (no need to
+    track a new id)."""
+    async def fast_sleep(_):
+        return None
+    monkeypatch.setattr(server.asyncio, "sleep", fast_sleep)
+
+    sid_before = (await client.call_tool("start_session", {})).data["session_id"]
+    server._sessions[sid_before].bot_raises_remaining = 1
+    await client.call_tool(
+        "ask", {"session_id": sid_before, "prompt": "ping"}
+    )
+    sid_after = server._sessions and next(iter(server._sessions))
+
+    assert sid_before == sid_after
+
+
+async def test_recovery_uses_random_wait_in_range(client, monkeypatch):
+    """Spec: 'wait for 1-3s'. The server must call sleep with a value in
+    that range; we don't constrain the randomness, just the bounds.
+    """
+    waits: list[float] = []
+    real_sleep = asyncio.sleep
+
+    async def recording_sleep(secs):
+        waits.append(secs)
+        await real_sleep(0)  # don't actually wait
+
+    monkeypatch.setattr(server.asyncio, "sleep", recording_sleep)
+
+    sid = (await client.call_tool("start_session", {})).data["session_id"]
+    server._sessions[sid].bot_raises_remaining = 1
+    await client.call_tool(
+        "ask", {"session_id": sid, "prompt": "ping"}
+    )
+
+    assert waits, "recovery must call asyncio.sleep at least once"
+    assert all(1.0 <= w <= 3.0 for w in waits), waits
 
 
 # --------------------------------------------------------------------------- #
